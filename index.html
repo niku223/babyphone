@@ -223,7 +223,7 @@
 
 <!-- START -->
 <section id="home" class="screen on">
-  <h1>👶 Babyphone <span class="hint" style="font-size:13px;font-weight:400">Version 17</span></h1>
+  <h1>👶 Babyphone <span class="hint" style="font-size:13px;font-weight:400">Version 18</span></h1>
   <p class="sub">Ein iPhone filmt, das andere schaut zu – Bild und Ton laufen nur über dein WLAN.</p>
   <div id="homeErr" class="err"></div>
 
@@ -355,13 +355,13 @@
         <p class="hint" style="margin:0" id="nvLive">Nachtsicht ist aus – oben unter „Licht &amp; Bild“ einschalten, dann siehst du jede Änderung sofort.</p>
         <div>
           <label for="nvAlphaR">Mittelung: <span id="nvAlphaVal"></span></label>
-          <input id="nvAlphaR" type="range" min="1" max="60" step="1">
+          <input id="nvAlphaR" type="range" min="0" max="100" step="1">
           <p class="hint" style="margin:4px 0 0">← stärker: ruhiger, aber Bewegung verwischt · schwächer: schärfer, aber rauschiger →</p>
         </div>
         <div>
           <label for="nvTargetR">Zielhelligkeit: <span id="nvTargetVal"></span></label>
-          <input id="nvTargetR" type="range" min="30" max="150" step="5">
-          <p class="hint" style="margin:4px 0 0">Wie hell die Automatik das Bild machen soll. Höher = heller, aber mehr sichtbares Rauschen.</p>
+          <input id="nvTargetR" type="range" min="30" max="255" step="5">
+          <p class="hint" style="margin:4px 0 0">Wie hell die Automatik das Bild machen soll. Höher = heller, aber mehr sichtbares Rauschen. Ab etwa 180 werden helle Stellen weiß.</p>
         </div>
         <div>
           <label for="nvGammaR">Schatten anheben (Gamma): <span id="nvGammaVal"></span></label>
@@ -428,7 +428,7 @@
     </details>
 
     <button id="monStop">Beenden</button>
-    <p class="hint" style="margin:0;text-align:center">Babyphone Version 17</p>
+    <p class="hint" style="margin:0;text-align:center">Babyphone Version 18</p>
   </div>
 </section>
 <div id="toast"></div>
@@ -1186,7 +1186,7 @@
   const NV_BASECAP = (window.matchMedia && matchMedia('(pointer: coarse)').matches) ? 720 : 1280; // Handy / PC (längere Bildseite)
   let nvCap = NV_BASECAP, nvMs = 0, nvLastAdj = 0;
   const NV_DEF = { a: 25, t: 75, g: 70, m: 48 }; // Standard: α = 0,25 · Ziel 75 · Gamma 0,70 · max. ×48
-  let nvA = +(load('bp_nva') || NV_DEF.a), nvT = +(load('bp_nvt') || NV_DEF.t), nvG = +(load('bp_nvg') || NV_DEF.g), nvM = +(load('bp_nvm') || NV_DEF.m);
+  let nvA = clamp(parseFloat(load('bp_nva')) || NV_DEF.a, 0.2, 60), nvT = +(load('bp_nvt') || NV_DEF.t), nvG = +(load('bp_nvg') || NV_DEF.g), nvM = +(load('bp_nvm') || NV_DEF.m);
   let NV_GAMMA = new Uint8Array(256), nvTick = 0;
   function buildGamma() { const g = nvG / 100; for (let i = 0; i < 256; i++) NV_GAMMA[i] = Math.round(255 * Math.pow(i / 255, g)); }
   buildGamma();
@@ -1254,17 +1254,24 @@
     if (nvOn) { nvAcc = null; nvTimer = setInterval(nvStep, 66); $('nvLive').textContent = 'Nachtsicht läuft – Messwerte folgen gleich…'; } // ~15 Bilder/s
     else $('nvLive').textContent = 'Nachtsicht ist aus – oben unter „Licht & Bild“ einschalten, dann siehst du jede Änderung sofort.';
   }
-  function fmtA(v) { return v + ' %' + (v <= 4 ? ' (sehr stark)' : v <= 15 ? ' (stark)' : v >= 45 ? ' (schwach)' : ''); }
+  // Regler läuft logarithmisch: Position 0–100 ↔ Mittelung 0,2 %–60 % (unten fein abgestuft, wo es auf Zehntel ankommt)
+  const posToA = p => 0.2 * Math.pow(300, p / 100);
+  const aToPos = a => Math.round(100 * Math.log(a / 0.2) / Math.log(300));
+  const roundA = a => a < 1 ? Math.round(a * 20) / 20 : a < 10 ? Math.round(a * 10) / 10 : Math.round(a);
+  function fmtA(v) {
+    const t = (v < 10 ? String(v) : String(Math.round(v))).replace('.', ',');
+    return t + ' %' + (v <= 1 ? ' (extrem)' : v <= 4 ? ' (sehr stark)' : v <= 15 ? ' (stark)' : v >= 45 ? ' (schwach)' : '');
+  }
   function applyNvTune() {
-    const lag = 100 / nvA / 15;
-    $('nvAlphaR').value = nvA;
-    $('nvAlphaVal').textContent = fmtA(nvA) + ' · ≈ ' + (lag < 1 ? lag.toFixed(2) : lag.toFixed(1)).replace('.', ',') + ' s Nachzieh-Zeit' +
-      (lag >= 3 ? ' ⚠️ Bewegungen erscheinen stark verzögert' : '');
+    const lag = 100 / nvA / 15; // Nachzieh-Zeit in s: ≈ 1/α Durchläufe à 1/15 s
+    $('nvAlphaR').value = aToPos(nvA);
+    $('nvAlphaVal').textContent = fmtA(nvA) + ' · ≈ ' + (lag < 1 ? lag.toFixed(2) : lag < 10 ? lag.toFixed(1) : String(Math.round(lag))).replace('.', ',') + ' s Nachzieh-Zeit' +
+      (lag >= 10 ? ' ⚠️ Bild zeigt einen Zustand von vor ' + Math.round(lag) + ' s – Bewegungen kommen erst so spät an' : lag >= 3 ? ' ⚠️ Bewegungen erscheinen stark verzögert' : '');
     $('nvTargetR').value = nvT; $('nvTargetVal').textContent = nvT + ' / 255';
     $('nvGammaR').value = nvG; $('nvGammaVal').textContent = (nvG / 100).toFixed(2).replace('.', ',');
     $('nvMaxR').value = nvM; $('nvMaxVal').textContent = '×' + nvM;
   }
-  $('nvAlphaR').addEventListener('input', e => { nvA = +e.target.value; store('bp_nva', nvA); applyNvTune(); });
+  $('nvAlphaR').addEventListener('input', e => { nvA = roundA(posToA(+e.target.value)); store('bp_nva', nvA); applyNvTune(); });
   $('nvTargetR').addEventListener('input', e => { nvT = +e.target.value; store('bp_nvt', nvT); applyNvTune(); });
   $('nvGammaR').addEventListener('input', e => { nvG = +e.target.value; store('bp_nvg', nvG); buildGamma(); applyNvTune(); });
   $('nvMaxR').addEventListener('input', e => { nvM = +e.target.value; store('bp_nvm', nvM); applyNvTune(); });
