@@ -223,7 +223,7 @@
 
 <!-- START -->
 <section id="home" class="screen on">
-  <h1>👶 Babyphone</h1>
+  <h1>👶 Babyphone <span class="hint" style="font-size:13px;font-weight:400">Version 17</span></h1>
   <p class="sub">Ein iPhone filmt, das andere schaut zu – Bild und Ton laufen nur über dein WLAN.</p>
   <div id="homeErr" class="err"></div>
 
@@ -373,6 +373,17 @@
           <input id="nvMaxR" type="range" min="8" max="128" step="4">
           <p class="hint" style="margin:4px 0 0">Obergrenze für die Automatik. Hoch = auch fast völlige Dunkelheit wird aufgehellt (sehr rauschig) – am besten zusammen mit starker Mittelung (5–10 %). Bei genug Licht nutzt die Automatik ohnehin weniger.</p>
         </div>
+        <div>
+          <label for="camFps">Bilder pro Sekunde der Kamera</label>
+          <select id="camFps">
+            <option value="10">10 – längste Belichtung, ruckelig</option>
+            <option value="15">15 – hell, passt genau zur Nachtsicht</option>
+            <option value="20">20 – Standard</option>
+            <option value="25">25 – flüssiger</option>
+            <option value="30">30 – am flüssigsten, dunkelste Bilder</option>
+          </select>
+          <p class="hint" style="margin:4px 0 0" id="camFpsInfo">Weniger Bilder pro Sekunde = längere Belichtung pro Bild = heller im Dunkeln. Die Nachtsicht verarbeitet höchstens ~15 Bilder/s.</p>
+        </div>
         <button id="nvReset">Auf Standard zurücksetzen</button>
       </div>
     </details>
@@ -417,6 +428,7 @@
     </details>
 
     <button id="monStop">Beenden</button>
+    <p class="hint" style="margin:0;text-align:center">Babyphone Version 17</p>
   </div>
 </section>
 <div id="toast"></div>
@@ -496,18 +508,18 @@
   let noiseSrc = null, noiseGain = null, noiseTimer = null;
   const monitors = new Map();
   const IOS_VER = (() => { const m = navigator.userAgent.match(/OS (\d+)[_.](\d+)/); return m && /iPhone|iPad|iPod/.test(navigator.userAgent) ? parseFloat(m[1] + '.' + m[2]) : 0; })();
-  const cs = { torch: false, torchAvail: false, torchConfirmed: false, torchErr: '', ios: IOS_VER, facing: '', qualityErr: '', quality: (load('bp_quality') === '1080' ? '1080' : '720'), capRes: '', light: 0, noise: 'off', noiseVol: 40, noiseMin: 30, noiseEnds: 0, lowlight: false, talk: false };
+  const cs = { torch: false, torchAvail: false, torchConfirmed: false, torchErr: '', ios: IOS_VER, facing: '', qualityErr: '', quality: (load('bp_quality') === '1080' ? '1080' : '720'), capRes: '', fps: ([10, 15, 20, 25, 30].includes(+load('bp_fps')) ? +load('bp_fps') : 20), capFps: 0, light: 0, noise: 'off', noiseVol: 40, noiseMin: 30, noiseEnds: 0, lowlight: false, talk: false };
   const camStatus = (t, c) => setStatus('camDot', 'camStatus', t, c);
 
   // Qualitätsstufen: 720p (Nacht – mehr Datenrate pro Bildpunkt, Sensor fasst Pixel zusammen) / 1080p (Tag)
   const QUALITY = {
-    '720':  { w: 1280, h: 720,  fps: 20, maxBitrate: 4000000 },
-    '1080': { w: 1920, h: 1080, fps: 30, maxBitrate: 6000000 }
+    '720':  { w: 1280, h: 720,  maxBitrate: 15000000 },   // 15 Mbit/s Obergrenze – im WLAN kein Problem
+    '1080': { w: 1920, h: 1080, maxBitrate: 15000000 }
   };
   function videoConstraints(withFacing) {
     const q = QUALITY[cs.quality] || QUALITY['720'];
     const c = { width: { ideal: q.w }, height: { ideal: q.h },
-      frameRate: cs.lowlight ? { ideal: 10, max: 12 } : { ideal: q.fps, max: 30 } };
+      frameRate: cs.lowlight ? { ideal: 10, max: 12 } : { ideal: cs.fps, max: cs.fps } }; // Bildrate am Monitor wählbar (Nachtsicht-Feineinstellung)
     if (withFacing) c.facingMode = { ideal: facing };
     return c;
   }
@@ -630,7 +642,7 @@
   // Höhere Datenrate erlauben: Standardwerte sind fürs Internet gedacht, im WLAN ist viel mehr Platz.
   // Mehr Bits pro Bildpunkt = dunkle Details und feines Rauschen überleben die Kompression (wichtig für die Nachtsicht).
   async function tuneSender(m) {
-    const want = cs.quality;
+    const want = cs.quality + '@' + cs.fps;
     if (m.tuned === want || m.tuning) return;
     const pc = m.call && m.call.peerConnection;
     if (!pc || pc.connectionState === 'new' || pc.connectionState === 'connecting') return;
@@ -640,9 +652,9 @@
     try {
       const prm = sender.getParameters();
       if (!prm.encodings || !prm.encodings.length) return;
-      const q = QUALITY[want];
+      const q = QUALITY[cs.quality] || QUALITY['720'];
       prm.encodings[0].maxBitrate = q.maxBitrate;
-      prm.encodings[0].maxFramerate = q.fps;
+      prm.encodings[0].maxFramerate = cs.fps;
       try { prm.degradationPreference = 'maintain-resolution'; } catch (e) {}
       await sender.setParameters(prm);
       m.tuned = want;
@@ -692,6 +704,13 @@
       } catch (e) {}
       for (const m of monitors.values()) m.tuned = '';
     }
+    if ('fps' in d && [10, 15, 20, 25, 30].includes(+d.fps) && +d.fps !== cs.fps) {
+      cs.fps = +d.fps; store('bp_fps', cs.fps);
+      await applyVideo();
+      // Übernimmt das iPhone die Bildrate am laufenden Stream nicht → Kamera neu starten
+      try { const f = stream.getVideoTracks()[0].getSettings().frameRate; if (f && f > cs.fps + 2) await restartStream(); } catch (e) {}
+      for (const m of monitors.values()) m.tuned = '';
+    }
     if ('light' in d) setLight(+d.light || 0);
     if ('noise' in d) setNoise(String(d.noise), +d.vol, +d.minutes);
     if ('talk' in d) cs.talk = !!d.talk;
@@ -722,7 +741,7 @@
         catch (e2) { cs.torch = false; cs.torchErr = e2.name || 'Fehler'; try { await vt.applyConstraints(videoConstraints(false)); } catch (__) {} }
       }
     }
-    try { const st0 = vt.getSettings(); if (st0.width) cs.capRes = st0.width + '×' + st0.height; } catch (e) {}
+    try { const st0 = vt.getSettings(); if (st0.width) cs.capRes = st0.width + '×' + st0.height; if (st0.frameRate) cs.capFps = Math.round(st0.frameRate); } catch (e) {}
     // getSettings().torch ist unter iOS 18 fehlerhaft (meldet „aus“, obwohl an) → nur nutzen, wenn der Browser den Blitz offiziell meldet
     if (capsTorch) { try { const st = vt.getSettings(); if (typeof st.torch === 'boolean') cs.torch = st.torch; } catch (e) {} }
   }
@@ -1122,9 +1141,14 @@
     if (s.noise !== 'off') tags.push('<span class="tag">🌊 Rauschen</span>');
     if (s.qualityErr && s.qualityErr !== lastQualErr) { toast('⚠️ ' + s.qualityErr, 8000); }
     lastQualErr = s.qualityErr || '';
+    if (s.fps) {
+      $('camFps').value = String(s.fps);
+      $('camFpsInfo').textContent = 'Eingestellt: ' + s.fps + ' Bilder/s' + (s.capFps ? ' · Kamera liefert laut iPhone ' + s.capFps : '') +
+        '. Weniger Bilder pro Sekunde = längere Belichtung = heller im Dunkeln. Die Nachtsicht verarbeitet höchstens ~15 Bilder/s.';
+    }
     if (s.quality) {
       $('qualSel').value = s.quality;
-      $('qualInfo').textContent = (s.qualityErr ? '⚠️ ' + s.qualityErr + ' ' : '') + 'Kamera nimmt auf mit ' + (s.capRes || '?') + ' · ' + (s.quality === '1080' ? 'bis 6 Mbit/s' : 'bis 4 Mbit/s') +
+      $('qualInfo').textContent = (s.qualityErr ? '⚠️ ' + s.qualityErr + ' ' : '') + 'Kamera nimmt auf mit ' + (s.capRes || '?') + ' · ' + 'bis 15 Mbit/s' +
         '. Im Dunkeln ist 720p meist besser: mehr Datenrate pro Bildpunkt, weniger Rauschen.';
     }
     $('monTags').innerHTML = tags.join('');
@@ -1136,6 +1160,7 @@
     qualGraceUntil = Date.now() + 15000; lastFrameAt = Date.now();
     if (sendCmd({ quality: e.target.value })) toast('Kamera stellt um auf ' + e.target.value + 'p…');
   };
+  $('camFps').onchange = e => { if (sendCmd({ fps: +e.target.value })) toast('Kamera stellt um auf ' + e.target.value + ' Bilder/s…'); };
   $('torchBtn').onclick = () => sendCmd({ torch: !(camState && camState.torch) });
 
   const sendLight = throttle(v => sendCmd({ light: v }), 250);
@@ -1168,7 +1193,10 @@
   let nvOn = load('bp_nv') === '1', nvTimer = null, nvAcc = null, nvWork = null, nvWctx = null, nvGain = 3;
   function nvStep() {
     const v = $('remoteVideo'), c = $('nvCanvas');
-    if (!v.videoWidth || v.readyState < 2) return;
+    if (!v.videoWidth || v.readyState < 2) {
+      if (++nvTick % 15 === 0) $('nvLive').textContent = 'Nachtsicht wartet auf Videobild… (Video: ' + v.videoWidth + '×' + v.videoHeight + ', Status ' + v.readyState + ')';
+      return;
+    }
     const t0 = performance.now();
     const st = $('stage'), dpr = window.devicePixelRatio || 1;
     const vLong = Math.max(v.videoWidth, v.videoHeight);
@@ -1181,7 +1209,12 @@
       nvWctx = nvWork.getContext('2d', { willReadFrequently: true }); nvAcc = null;
     }
     let img;
-    try { nvWctx.drawImage(v, 0, 0, w, h); img = nvWctx.getImageData(0, 0, w, h); } catch (e) { return; }
+    try { nvWctx.drawImage(v, 0, 0, w, h); img = nvWctx.getImageData(0, 0, w, h); }
+    catch (e) {
+      // Früher still abgebrochen – jetzt sichtbar, damit man Browser-Probleme erkennt
+      if (++nvTick % 15 === 0) $('nvLive').textContent = '⚠️ Nachtsicht kann das Videobild nicht auslesen: ' + (e.name || 'Fehler') + ' – ' + (e.message || '');
+      return;
+    }
     const d = img.data, n = d.length;
     if (!nvAcc) { nvAcc = new Float32Array(n); for (let i = 0; i < n; i++) nvAcc[i] = d[i]; }
     else { const a = nvA / 100; for (let i = 0; i < n; i++) nvAcc[i] += (d[i] - nvAcc[i]) * a; }
