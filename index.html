@@ -235,7 +235,7 @@
 
 <!-- START -->
 <section id="home" class="screen on">
-  <h1>👶 Babyphone <span class="hint" style="font-size:13px;font-weight:400">Version 19</span></h1>
+  <h1>👶 Babyphone <span class="hint" style="font-size:13px;font-weight:400">Version 21</span></h1>
   <p class="sub">Ein iPhone filmt, das andere schaut zu – Bild und Ton laufen nur über dein WLAN.</p>
   <div id="homeErr" class="err"></div>
 
@@ -331,6 +331,25 @@
       </button>
     </div>
     <button id="talkBtn">🎙️ Gedrückt halten zum Sprechen</button>
+
+    <details class="card" id="boostCard">
+      <summary><span>🔊 Verstärkung: <span id="boostSum"></span> · Rauschfilter: <span id="nrSum"></span></span></summary>
+      <div class="body">
+        <div>
+          <label for="boostR">Verstärkung: <span id="boostVal"></span></label>
+          <input id="boostR" type="range" min="0" max="100" step="1">
+          <div class="row hint" style="justify-content:space-between"><span>aus</span><span>leicht</span><span>mittel</span><span>stark</span><span>extrem</span></div>
+        </div>
+        <div>
+          <label for="nrR">Rauschfilter: <span id="nrVal"></span></label>
+          <input id="nrR" type="range" min="0" max="100" step="5">
+          <div class="row hint" style="justify-content:space-between"><span>aus</span><span>leicht</span><span>mittel</span><span>stark</span></div>
+        </div>
+        <p class="hint" style="margin:0" id="boostLive"></p>
+        <p class="hint" style="margin:0"><b>Verstärkung:</b> Leises wird lauter, Lautes automatisch begrenzt (kein Übersteuern bei Schreien).<br><b>Rauschfilter:</b> lernt in ein paar Sekunden das gleichmäßige Rauschen und zieht es ab. Zu stark eingestellt kann er sehr leises Atmen mit wegnehmen.<br>Beides wirkt nur hier am Monitor, nicht auf Geräuschpegel und Alarm-Schwelle.</p>
+        <p class="hint" style="margin:0;color:var(--warn)" id="boostWarn"></p>
+      </div>
+    </details>
 
     <details class="card">
       <summary>💡 Licht &amp; Bild</summary>
@@ -440,7 +459,7 @@
     </details>
 
     <button id="monStop">Beenden</button>
-    <p class="hint" style="margin:0;text-align:center">Babyphone Version 19</p>
+    <p class="hint" style="margin:0;text-align:center">Babyphone Version 21</p>
   </div>
 </section>
 <div id="toast"></div>
@@ -914,7 +933,7 @@
     show('mon');
     $('monCode').textContent = '🔑 ' + code;
     camId = PREFIX + code + '-cam';
-    applyThreshold(); applyAlarmBtn(); applyBright(); applyNvTune(); applyNv(); layoutVideo(); renderLog(); applyCamState(null);
+    applyThreshold(); applyBoost(); applyAlarmBtn(); applyBright(); applyNvTune(); applyNv(); layoutVideo(); renderLog(); applyCamState(null);
     keepAwake();
     monStatus('Verbinde…', 'warn');
 
@@ -928,7 +947,7 @@
       c.on('stream', s => {
         lastFrames = -1; lastFrameAt = Date.now();
         const v = $('remoteVideo');
-        v.srcObject = s; v.muted = !soundOn || talking;
+        v.srcObject = s; boostFail = ''; routeAudio();
         v.play().catch(() => {});
         monStatus('Live', 'ok');
       });
@@ -1092,6 +1111,7 @@
     }
     if (conn && conn.open) { try { conn.send({ t: 'hb' }); } catch (e) {} }
     if (++tickN % 2 === 0) checkMedia();
+    boostWatch();
     if (lastNoise) {
       const s = Math.round((Date.now() - lastNoise) / 1000);
       $('lastNoise').textContent = 'Letztes Geräusch: ' + (s < 5 ? 'jetzt' : s < 60 ? 'vor ' + s + ' s' : 'vor ' + Math.round(s / 60) + ' min');
@@ -1099,6 +1119,7 @@
   }
 
   function onLevel(v) {
+    camLvl = v;
     $('monMeter').style.width = v + '%';
     $('fsMeter').style.width = v + '%';
     if (v >= threshold && !talking) {
@@ -1108,6 +1129,238 @@
       if (alarmOn && !soundOn && Date.now() - lastBeep > 4000) { lastBeep = Date.now(); beep(880, 0.2, 2); }
     }
   }
+
+  // --- Ton-Verstärkung (nur am Monitor) ---
+  // Aus (×1): Ton kommt wie bisher direkt aus dem Video-Element.
+  // An: Video-Element stumm, der Ton läuft über WebAudio:
+  // Quelle → Hochpass 100 Hz → Tiefpass 8 kHz → Verstärker → Begrenzer → Sicherheits-Kennlinie → Lautsprecher
+  const BOOST_MAX = 100;
+  const COMP_MAKEUP = 2.2; // Der Begrenzer hebt von sich aus um diesen Faktor an → vorher herausrechnen
+  let boost = clamp(parseFloat(load('bp_boost') || '1') || 1, 1, BOOST_MAX);
+  let bst = null, boostFail = '', boostDead = 0, camLvl = 0;
+  const posToB = p => { const b = Math.pow(BOOST_MAX, p / 100); return b < 10 ? Math.round(b * 10) / 10 : Math.round(b); };
+  const bToPos = b => Math.round(100 * Math.log(b) / Math.log(BOOST_MAX));
+  const fmtB = b => String(b).replace('.', ',');
+  const boostWord = b => b <= 1 ? 'aus' : b < 3.5 ? 'leicht' : b < 11 ? 'mittel' : b < 35 ? 'stark' : 'extrem';
+  const boostActive = () => soundOn && wantChain() && !boostFail && !!bst;
+
+  // --- Rauschfilter ---
+  // Läuft als AudioWorklet (eigener Audio-Thread). Prinzip: Ton in 1024er-Blöcke → FFT → pro Frequenz den leisesten Stand
+  // der letzten ~8 s als Rauschen merken → Frequenzen, die kaum darüber liegen, absenken → zurückrechnen.
+  const NR_CODE = `
+    class NoiseFilter extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        const N = this.N = 1024; this.H = 256; this.K = N / 2 + 1;
+        this.inB = new Float32Array(N); this.ola = new Float32Array(N); this.q = new Float32Array(this.H);
+        this.pos = 0;
+        this.win = new Float32Array(N); for (let i = 0; i < N; i++) this.win[i] = Math.sqrt(0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+        this.re = new Float32Array(N); this.im = new Float32Array(N);
+        this.cos = new Float32Array(N / 2); this.sin = new Float32Array(N / 2);
+        for (let i = 0; i < N / 2; i++) { this.cos[i] = Math.cos(2 * Math.PI * i / N); this.sin[i] = -Math.sin(2 * Math.PI * i / N); }
+        this.rev = new Uint16Array(N); const bits = Math.log2(N);
+        for (let i = 0; i < N; i++) { let r = 0; for (let b = 0; b < bits; b++) if (i >> b & 1) r |= 1 << (bits - 1 - b); this.rev[i] = r; }
+        this.amount = 0; this.redSum = 0; this.redN = 0;
+        this.reset();
+        this.port.onmessage = e => { this.amount = Math.max(0, Math.min(1, +e.data || 0)); };
+      }
+      reset() {
+        const K = this.K;
+        this.S = null; this.hold = 12; this.sub = []; this.cur = new Float32Array(K).fill(1e9); this.frames = 0;
+        this.prev = new Float32Array(K).fill(1); this.G = new Float32Array(K).fill(1); this.G2 = new Float32Array(K);
+        this.ola.fill(0); this.q.fill(0); this.inB.fill(0);
+      }
+      fft(re, im) {
+        const N = this.N, rev = this.rev;
+        for (let i = 0; i < N; i++) { const j = rev[i]; if (j > i) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+        for (let s = 2; s <= N; s <<= 1) {
+          const h = s >> 1, st = N / s;
+          for (let i = 0; i < N; i += s) for (let k = 0; k < h; k++) {
+            const c = this.cos[k * st], d = this.sin[k * st], a = i + k, b = a + h;
+            const x = re[b] * c - im[b] * d, y = re[b] * d + im[b] * c;
+            re[b] = re[a] - x; im[b] = im[a] - y; re[a] += x; im[a] += y;
+          }
+        }
+      }
+      frame() {
+        const { N, H, K, re, im, win, G, G2, prev } = this;
+        for (let i = 0; i < N; i++) { re[i] = this.inB[i] * win[i]; im[i] = 0; }
+        this.fft(re, im);
+        const P = this.P || (this.P = new Float32Array(K));
+        for (let k = 0; k < K; k++) P[k] = re[k] * re[k] + im[k] * im[k] + 1e-12;
+        let e = 0; for (let k = 0; k < K; k++) e += P[k];
+        // Digitale Stille (Verbindungsaufbau) nicht als "Rauschen" lernen, sonst wirkt der Filter erst nach 8 s
+        if (e < 1e-10 * N * N / 4) this.hold = 12;
+        const learn = this.hold <= 0; if (!learn) this.hold--;
+        if (!this.S || !learn) this.S = P.slice();
+        const S = this.S, cur = this.cur;
+        if (learn) for (let k = 0; k < K; k++) { S[k] = 0.92 * S[k] + 0.08 * P[k]; if (S[k] < cur[k]) cur[k] = S[k]; }
+        // Rauschen = leisester Stand jeder Frequenz in den letzten ~8 s (8 Abschnitte à 1 s)
+        if (learn && ++this.frames >= sampleRate / H) { this.sub.push(cur.slice()); if (this.sub.length > 8) this.sub.shift(); cur.set(S); this.frames = 0; }
+        const Nz = this.Nz || (this.Nz = new Float32Array(K));
+        let tot = 0;
+        for (let k = 0; k < K; k++) { let m = cur[k]; for (const s of this.sub) if (s[k] < m) m = s[k]; Nz[k] = m > 1e8 ? 1e-12 : m * 1.9; tot += Nz[k]; }
+        // Schutz: was dauerhaft lauter als etwa -40 dB ist (z. B. langes Schreien), gilt nie als Rauschen
+        const cap = 1e-4 * N * N / 4; if (tot > cap) { const f = cap / tot; for (let k = 0; k < K; k++) Nz[k] *= f; }
+        const floor = Math.pow(10, -30 * this.amount / 20), over = 1 + this.amount;
+        let pi = 0, po = 0;
+        for (let k = 0; k < K; k++) {
+          const g = P[k] / (Nz[k] * over);
+          const xi = 0.96 * G[k] * G[k] * prev[k] + 0.04 * Math.max(g - 1, 0);
+          G[k] = Math.max(xi / (1 + xi), 0.03); prev[k] = g;
+        }
+        for (let k = 0; k < K; k++) {
+          const a = G[k ? k - 1 : 0], b = G[k < K - 1 ? k + 1 : k];
+          const g = G2[k] = Math.max(floor, 0.25 * a + 0.5 * G[k] + 0.25 * b);
+          pi += P[k]; po += P[k] * g * g;
+          re[k] *= g; im[k] *= g;
+          if (k > 0 && k < N / 2) { re[N - k] = re[k]; im[N - k] = -im[k]; }
+        }
+        this.redSum += 10 * Math.log10(po / pi); 
+        if (++this.redN >= 90) { this.port.postMessage(this.redSum / this.redN); this.redSum = this.redN = 0; }
+        for (let i = 0; i < N; i++) im[i] = -im[i];
+        this.fft(re, im);
+        const ola = this.ola;
+        for (let i = 0; i < N; i++) ola[i] += re[i] * win[i] / N / 2;
+        if (!isFinite(ola[0]) || !isFinite(ola[N >> 1])) { this.reset(); return; }
+        this.q.set(ola.subarray(0, H)); ola.copyWithin(0, H); ola.fill(0, N - H);
+      }
+      process(inputs, outputs) {
+        const o = outputs[0][0], x = inputs[0][0], { N, H } = this;
+        for (let i = 0; i < o.length; i++) {
+          o[i] = this.q[this.pos];
+          this.inB[N - H + this.pos] = x ? x[i] : 0;
+          if (++this.pos === H) { this.pos = 0; this.frame(); this.inB.copyWithin(0, H); }
+        }
+        return true;
+      }
+    }
+    registerProcessor('noise-filter', NoiseFilter);
+  `;
+  let nr = clamp(parseInt(load('bp_nr') || '0', 10) || 0, 0, 100), nrReady = false, nrLoading = false, nrFail = '', nrRed = 0, nrDead = 0;
+  const wantChain = () => boost > 1 || (nr > 0 && !nrFail);
+  const nrWord = n => n <= 0 ? 'aus' : n <= 35 ? 'leicht' : n <= 70 ? 'mittel' : 'stark';
+  function loadNr() {
+    if (nrReady || nrLoading || nrFail || !audioCtx) return;
+    if (!audioCtx.audioWorklet || !window.AudioWorkletNode) { nrFail = 'Rauschfilter wird von diesem Browser nicht unterstützt'; return; }
+    nrLoading = true;
+    const url = URL.createObjectURL(new Blob([NR_CODE], { type: 'text/javascript' }));
+    audioCtx.audioWorklet.addModule(url)
+      .then(() => { nrReady = true; }, () => { nrFail = 'Rauschfilter startet auf diesem Gerät nicht'; })
+      .then(() => { nrLoading = false; URL.revokeObjectURL(url); dropBoost(); routeAudio(); });
+  }
+  function nrBroken(msg) { nrFail = msg; dropBoost(); routeAudio(); toast('⚠️ Rauschfilter ausgefallen – Ton läuft ohne Filter weiter', 6000); }
+
+  function dropBoost() {
+    if (!bst) return;
+    [bst.src, bst.nrNode, bst.out].forEach(n => { if (!n) return; try { n.disconnect(); } catch (e) {} });
+    bst = null;
+  }
+  function buildBoost(s) {
+    if (bst && bst.stream === s && !!bst.nrNode === (nrReady && !nrFail)) return true;
+    dropBoost();
+    if (!audioCtx || !s || !s.getAudioTracks().length) return false;
+    try {
+      const c = audioCtx, src = c.createMediaStreamSource(s);
+      const hp = c.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 100;
+      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 8000;
+      const inp = c.createAnalyser(); inp.fftSize = 2048;
+      const g = c.createGain(); g.gain.value = 0;
+      const lim = c.createDynamicsCompressor();
+      lim.threshold.value = -12; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.002; lim.release.value = 0.25;
+      const clip = c.createWaveShaper(), curve = new Float32Array(2049);
+      for (let i = 0; i < curve.length; i++) {
+        const x = i / 1024 - 1, a = Math.abs(x);
+        curve[i] = a <= 0.7 ? x : Math.sign(x) * (0.7 + 0.25 * Math.tanh((a - 0.7) / 0.25));
+      }
+      clip.curve = curve;
+      const out = c.createAnalyser(); out.fftSize = 2048;
+      let nrNode = null;
+      if (nrReady && !nrFail) {
+        nrNode = new AudioWorkletNode(c, 'noise-filter', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit' });
+        nrNode.port.postMessage(nr / 100);
+        nrNode.port.onmessage = e => { nrRed = +e.data || 0; };
+        nrNode.onprocessorerror = () => nrBroken('Rauschfilter abgestürzt');
+      }
+      src.connect(hp).connect(lp).connect(inp);
+      (nrNode ? inp.connect(nrNode) : inp).connect(g).connect(lim).connect(clip).connect(out).connect(c.destination);
+      bst = { stream: s, src, inp, nrNode, g, lim, out, buf: new Float32Array(2048) };
+      boostDead = nrDead = nrRed = 0;
+      return true;
+    } catch (e) { bst = null; return false; }
+  }
+  // Einzige Stelle, die entscheidet, woher der Ton kommt (nie beide Wege gleichzeitig)
+  function routeAudio(delay = 0) {
+    const v = $('remoteVideo'), want = soundOn && !talking;
+    let useBoost = false;
+    if (nr > 0) loadNr();
+    if (want && wantChain() && !boostFail && v.srcObject) {
+      useBoost = buildBoost(v.srcObject);
+      if (!useBoost && v.srcObject.getAudioTracks().length) boostFail = 'Verstärkung startet auf diesem Gerät nicht';
+    }
+    if (bst) {
+      const t = audioCtx.currentTime, p = bst.g.gain;
+      p.cancelScheduledValues(t);
+      if (useBoost) p.setTargetAtTime(boost / COMP_MAKEUP, t + delay, 0.06);
+      else { p.setValueAtTime(0, t); if (!soundOn || !wantChain() || boostFail) dropBoost(); }
+    }
+    const mute = !want || useBoost;
+    if (v.muted !== mute) v.muted = mute;
+    if (!mute && v.paused) v.play().catch(() => {});
+    applyBoost(); applySwitches();
+  }
+  function rmsDb(an) {
+    an.getFloatTimeDomainData(bst.buf);
+    let sum = 0; for (const x of bst.buf) sum += x * x;
+    return 10 * Math.log10(sum / bst.buf.length + 1e-14);
+  }
+  // Jede Sekunde: kommt verstärkter Ton wirklich an? Sonst zurück auf normalen Ton – ein stummes Babyphone wäre schlimmer.
+  function boostWatch() {
+    if (!boostActive() || talking || !connected) {
+      boostDead = 0;
+      if (boostFail === 'Audio pausiert' && audioCtx && audioCtx.state === 'running') { boostFail = ''; routeAudio(); }
+      return;
+    }
+    const running = audioCtx.state === 'running';
+    if (!running) audioCtx.resume().catch(() => {});
+    const a = rmsDb(bst.inp), b = rmsDb(bst.out);
+    boostDead = (!running || (a < -120 && camLvl > 8)) ? boostDead + 1 : 0;
+    if (boostDead >= 4) {
+      boostFail = running ? 'Verstärker bekommt keinen Ton' : 'Audio pausiert';
+      routeAudio();
+      toast('⚠️ Ton-Verstärkung ausgefallen – normaler Ton läuft weiter', 6000);
+      return;
+    }
+    nrDead = (bst.nrNode && a > -90 && b < -125) ? nrDead + 1 : 0; // Filter liefert nichts → ohne Filter weiter
+    if (nrDead >= 3) { nrBroken('Rauschfilter liefert keinen Ton'); return; }
+    const red = bst.lim.reduction;
+    $('boostLive').textContent = 'Live: ' + Math.round(Math.max(a, -99)) + ' dB → ' + Math.round(Math.max(b, -99)) + ' dB' +
+      ((typeof red === 'number' ? red : red.value) < -1 ? ' · Begrenzer aktiv' : '') +
+      (bst.nrNode && nr > 0 ? ' · Filter nimmt ' + Math.max(0, Math.round(-nrRed)) + ' dB weg' : '');
+  }
+  function applyBoost() {
+    $('boostR').value = bToPos(boost);
+    const t = boost <= 1 ? 'aus' : '×' + fmtB(boost) + ' (' + boostWord(boost) + ')';
+    $('boostSum').textContent = t;
+    $('boostVal').textContent = boost <= 1 ? 'aus (normaler Ton)' : t + ' · +' + Math.round(20 * Math.log10(boost)) + ' dB';
+    $('nrR').value = nr;
+    $('nrSum').textContent = nrWord(nr);
+    $('nrVal').textContent = nr <= 0 ? 'aus' : nrWord(nr) + ' · Rauschen bis −' + Math.round(nr * 0.3) + ' dB';
+    $('boostLive').textContent = !wantChain() ? 'Beides aus – normaler Ton.'
+      : !soundOn ? '🔇 Live-Ton ist AUS – beides wirkt erst, wenn du ihn einschaltest.'
+      : boostFail ? '' : 'Live: Messwerte folgen gleich…';
+    $('boostWarn').textContent = boostFail && wantChain() ? '⚠️ ' + boostFail + ' – es läuft der normale Ton ohne Verstärkung und Filter.'
+      : nrFail && nr > 0 ? '⚠️ ' + nrFail + ' – Ton läuft ohne Rauschfilter.'
+      : boost >= 35 ? '⚠️ Extrem: starkes Rauschen. Vorsicht mit Kopfhörern, und Monitor nicht im selben Raum wie die Kamera (pfeift).' : '';
+  }
+  $('boostR').addEventListener('input', e => {
+    makeAudioCtx(); boost = posToB(+e.target.value); store('bp_boost', boost); boostFail = ''; routeAudio();
+  });
+  $('nrR').addEventListener('input', e => {
+    makeAudioCtx(); nr = +e.target.value; store('bp_nr', nr); nrFail = ''; boostFail = '';
+    if (bst && bst.nrNode) bst.nrNode.port.postMessage(nr / 100);
+    routeAudio();
+  });
 
   function beep(freq, dur, times, vol = 0.6) {
     if (!audioCtx) return;
@@ -1324,7 +1577,7 @@
     b.querySelector('.sw-state').textContent = stateText;
   }
   function applySwitches() {
-    setSwitch('soundBtn', soundOn, soundOn ? '🔊' : '🔇', soundOn ? 'AN · du hörst mit' : 'AUS · stumm');
+    setSwitch('soundBtn', soundOn, soundOn ? '🔊' : '🔇', soundOn ? 'AN · ' + (!boostActive() ? 'du hörst mit' : [boost > 1 ? 'verstärkt ×' + fmtB(boost) : '', bst.nrNode && nr > 0 ? 'gefiltert' : ''].filter(Boolean).join(' · ')) : 'AUS · stumm');
     setSwitch('alarmBtn', alarmOn, alarmOn ? '🔔' : '🔕',
       !alarmOn ? 'AUS · kein Piepton!' : (soundOn ? 'AN · ruht, solange Live-Ton an' : 'AN · piept bei Geräusch'),
       true); // AUS beim Alarm = Warnfarbe, weil sicherheitsrelevant
@@ -1339,7 +1592,7 @@
   function toggleSound() {
     makeAudioCtx();
     soundOn = !soundOn;
-    const v = $('remoteVideo'); v.muted = !soundOn || talking; v.play().catch(() => {});
+    boostFail = ''; routeAudio(); $('remoteVideo').play().catch(() => {});
     applySwitches();
   }
   $('soundBtn').onclick = toggleSound;
@@ -1381,14 +1634,14 @@
     }
     if (!talking) return; // während der Berechtigungsabfrage losgelassen
     talkStream.getAudioTracks().forEach(t => { t.enabled = true; });
-    $('remoteVideo').muted = true; // keine Rückkopplung
+    routeAudio(); // Ton stumm, solange gesprochen wird (keine Rückkopplung)
     sendCmd({ talk: true });
   }
   function talkStop() {
     if (!talking) return;
     talking = false; resetTalkBtn();
     if (talkStream) talkStream.getAudioTracks().forEach(t => { t.enabled = false; });
-    $('remoteVideo').muted = !soundOn;
+    routeAudio(0.4); // verstärkten Ton erst nach dem eigenen Echo wieder einblenden
     if (conn && conn.open) sendCmd({ talk: false });
   }
   ['talkBtn', 'fsTalk'].forEach(id => {
@@ -1477,6 +1730,7 @@
     }
     keepAwake();
     if (audioCtx) audioCtx.resume();
+    if (role === 'mon') { boostFail = ''; routeAudio(); }
     if (role === 'cam' && stream) {
       if (stream.getTracks().some(t => t.readyState === 'ended')) await restartStream();
       if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
